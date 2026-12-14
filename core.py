@@ -327,8 +327,12 @@ def clear_item_queue(items_queue, new_items_queue):
 
             # If already in db, pass
             last_query_timestamp = db.get_last_timestamp(query_id)
+            # The watermark is only meaningful when the API actually supplied a
+            # listing time. Otherwise raw_timestamp is merely when we saw the item,
+            # and comparing it against the watermark would discard new items.
             if (
-                last_query_timestamp is not None
+                item.has_real_timestamp
+                and last_query_timestamp is not None
                 and last_query_timestamp >= item.raw_timestamp
             ):
                 pass
