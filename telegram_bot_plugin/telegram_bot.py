@@ -4,10 +4,21 @@ from telegram.error import RetryAfter
 import db
 import core
 import asyncio
+import html
+import io
+import re
+import requests
+from PIL import Image
 from logger import get_logger
 
 # Get logger for this module
 logger = get_logger(__name__)
+
+# Vinted serves item photos only as WebP, which Telegram Web does not show in link
+# previews, so the photo linked in the message is re-sent as a JPEG upload.
+VINTED_IMAGE_RE = re.compile(r'href=["\'](https://images\d*\.vinted\.net/[^"\']+)["\']')
+# Telegram rejects photo captions longer than this.
+CAPTION_LIMIT = 1024
 
 
 async def hello(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -260,14 +271,44 @@ class LeRobot:
                 buttons = [[InlineKeyboardButton(text=text, url=url)]]
                 if buy_url and buy_text:
                     buttons.append([InlineKeyboardButton(text=buy_text, url=buy_url)])
-                await self.bot.send_message(
-                    chat_ID,
-                    content,
-                    parse_mode="HTML",
-                    read_timeout=40,
-                    write_timeout=40,
-                    reply_markup=InlineKeyboardMarkup(buttons),
-                )
+
+                # Convert the linked Vinted photo to JPEG and send it with the
+                # message as caption; without a photo, or when the message is
+                # too long for a caption, send the plain message as before.
+                photo = None
+                image_match = VINTED_IMAGE_RE.search(content)
+                if image_match and len(content) <= CAPTION_LIMIT:
+                    try:
+                        response = await asyncio.to_thread(
+                            requests.get, html.unescape(image_match.group(1)), timeout=15
+                        )
+                        response.raise_for_status()
+                        image = Image.open(io.BytesIO(response.content)).convert("RGB")
+                        buffer = io.BytesIO()
+                        image.save(buffer, format="JPEG", quality=90)
+                        photo = buffer.getvalue()
+                    except Exception as e:
+                        logger.warning(f"Could not convert item photo, sending text only: {e}")
+
+                if photo:
+                    await self.bot.send_photo(
+                        chat_ID,
+                        photo,
+                        caption=content,
+                        parse_mode="HTML",
+                        read_timeout=40,
+                        write_timeout=40,
+                        reply_markup=InlineKeyboardMarkup(buttons),
+                    )
+                else:
+                    await self.bot.send_message(
+                        chat_ID,
+                        content,
+                        parse_mode="HTML",
+                        read_timeout=40,
+                        write_timeout=40,
+                        reply_markup=InlineKeyboardMarkup(buttons),
+                    )
         except RetryAfter as e:
             retry_after = e.retry_after
             logger.error(
