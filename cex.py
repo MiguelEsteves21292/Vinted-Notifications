@@ -83,6 +83,13 @@ def search_cex(title):
         return None
 
 
+# Vinted answers 429 when item pages are requested faster than about one every
+# two seconds, so page requests are spaced out and a 429 is retried after a wait.
+ITEM_PAGE_MIN_INTERVAL = 2.5
+ITEM_PAGE_RETRY_WAITS = (30, 60, 120, 240)
+_last_item_page_fetch = 0.0
+
+
 def get_vinted_item_details(item_url):
     """
     Scrape a Vinted item page to extract model, storage and processor.
@@ -110,9 +117,22 @@ def get_vinted_item_details(item_url):
             proxy_dict = proxies.convert_proxy_string_to_dict(proxies.get_random_proxy())
         except Exception:
             proxy_dict = {}
-        response = requests.get(
-            item_url, headers=headers, timeout=15, proxies=proxy_dict
-        )
+        global _last_item_page_fetch
+        for wait in ITEM_PAGE_RETRY_WAITS + (None,):
+            delay = _last_item_page_fetch + ITEM_PAGE_MIN_INTERVAL - time.time()
+            if delay > 0:
+                time.sleep(delay)
+            response = requests.get(
+                item_url, headers=headers, timeout=15, proxies=proxy_dict
+            )
+            _last_item_page_fetch = time.time()
+            if response.status_code != 429 or wait is None:
+                break
+            # Honour Retry-After when Vinted sends it, else use the back-off step.
+            retry_after = response.headers.get("Retry-After", "")
+            wait = int(retry_after) if retry_after.isdigit() else wait
+            logger.info(f"Item page rate-limited (429), retrying in {wait}s: {item_url}")
+            time.sleep(wait)
         if response.status_code != 200:
             logger.warning(
                 f"Item page fetch failed ({response.status_code}) for {item_url}; "
@@ -121,10 +141,12 @@ def get_vinted_item_details(item_url):
             return result
         text = response.text
 
+        # Attribute values sit after escaped navigation URLs, often more than 300
+        # raw chars past the key, so each field reads a 600-char window.
         # Extract model
         idx = text.find("model_nav")
         if idx >= 0:
-            chunk = text[idx : idx + 300]
+            chunk = text[idx : idx + 600]
             unescaped = chunk.encode().decode("unicode_escape", errors="replace")
             match = re.search(r'"value":"([^"]+)"', unescaped)
             if match:
@@ -134,7 +156,7 @@ def get_vinted_item_details(item_url):
         for field in ("internal_memory_capacity", "storage_capacity"):
             idx = text.find(field)
             if idx >= 0:
-                chunk = text[idx : idx + 300]
+                chunk = text[idx : idx + 600]
                 unescaped = chunk.encode().decode("unicode_escape", errors="replace")
                 match = re.search(r'"value":"([^"]+)"', unescaped)
                 if match:
@@ -144,7 +166,7 @@ def get_vinted_item_details(item_url):
         # Extract processor
         idx = text.find("computer_cpu_line")
         if idx >= 0:
-            chunk = text[idx : idx + 300]
+            chunk = text[idx : idx + 600]
             unescaped = chunk.encode().decode("unicode_escape", errors="replace")
             match = re.search(r'"value":"([^"]+)"', unescaped)
             if match:
